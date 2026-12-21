@@ -59,7 +59,7 @@ argument to the version-aware entry point, before building/running the app:
 
 On Hyprland, a supplied version at or above 2.54.3 then skips the
 DMABUF-renderer disable and keeps accelerated rendering. An absent or
-unparseable version fails closed (the workaround is applied exactly as with
+unparsable version fails closed (the workaround is applied exactly as with
 `apply_workaround_with_options`). The gate affects only automatic selection on
 Hyprland: X11 still disables the DMABUF renderer, strict-explicit-sync
 compositors (e.g. KWin) still disable NVIDIA explicit sync, explicit force

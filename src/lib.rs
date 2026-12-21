@@ -52,7 +52,7 @@
 //! Tauri apps via `tauri::webview_version().ok().as_deref()` - can pass it to
 //! [`apply_workaround_with_options_and_webkit_version`]; a version at or above
 //! 2.54.3 then skips that workaround and keeps the accelerated renderer. An
-//! absent or unparseable version fails closed, and the X11
+//! absent or unparsable version fails closed, and the X11
 //! and strict-explicit-sync branches are unaffected by the version.
 //!
 //! ## Wayland
@@ -177,7 +177,7 @@
 //! Like [`apply_workaround_with_options`], plus a caller-supplied running
 //! WebKitGTK version. On Hyprland, a version at or above 2.54.3 (the first
 //! release with the upstream explicit-sync fix) skips the DMABUF-renderer
-//! disable; an absent or unparseable version keeps the fail-closed
+//! disable; an absent or unparsable version keeps the fail-closed
 //! behavior. Force flags and already-set workaround environment variables
 //! keep their existing precedence over the version gate.
 //!
@@ -1110,7 +1110,7 @@ pub fn apply_workaround_with_options(options: ApplyWorkaroundOptions) {
 /// when the version is at or above the first release containing the upstream
 /// explicit-sync fix (WebKitGTK 2.54.3), the DMABUF-renderer disable is not
 /// selected and the accelerated renderer is kept. When the version is absent,
-/// unknown, or unparseable, behavior is fail-closed. The
+/// unknown, or unparsable, behavior is fail-closed. The
 /// version gate affects only automatic selection on Hyprland Wayland
 /// sessions: X11 still disables the DMABUF renderer, strict-explicit-sync
 /// compositors still disable NVIDIA explicit sync, explicit force flags still
