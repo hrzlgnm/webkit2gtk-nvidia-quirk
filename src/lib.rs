@@ -706,10 +706,18 @@ const WEBKITGTK_VERSION_WITH_HYPR_FIX: (u32, u32, u32) = (2, 54, 3);
 /// (missing or extra components, non-numeric text, empty string, `None`) is
 /// treated as an unknown version so detection fails closed.
 fn parse_webkit_version(version: Option<&str>) -> Option<(u32, u32, u32)> {
+    // Rust's unsigned parse accepts a leading `+`, so require ASCII digits
+    // only: a signed component is malformed here and must fail closed.
+    fn component(s: &str) -> Option<u32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
     let mut parts = version?.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let micro = parts.next()?.parse().ok()?;
+    let major = component(parts.next()?)?;
+    let minor = component(parts.next()?)?;
+    let micro = component(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -1719,7 +1727,10 @@ mod tests {
 
         #[test]
         fn test_parse_webkit_version_rejects_anything_else() {
-            for version in ["2.54", "2.54.3.1", "", "latest", "2.54.x", "2..3", ".54.3"] {
+            for version in [
+                "2.54", "2.54.3.1", "", "latest", "2.54.x", "2..3", ".54.3", "+2.54.3", "2.+54.3",
+                "2.54.+3",
+            ] {
                 assert_eq!(
                     parse_webkit_version(Some(version)),
                     None,
