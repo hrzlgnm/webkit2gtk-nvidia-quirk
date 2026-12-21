@@ -27,7 +27,7 @@ then `XDG_SESSION_TYPE`, then `WAYLAND_DISPLAY`/`DISPLAY`.
 ## Quick Start
 
 ```rust,no_run
-#[cfg(target_os == "linux")]
+#[cfg(target_os = "linux")]
 {
     use webkit2gtk_nvidia_quirk::{apply_workaround_with_options, ApplyWorkaroundOptions};
 
@@ -44,7 +44,7 @@ Tauri can - pass `tauri::webview_version().ok().as_deref()` as the second
 argument to the version-aware entry point, before building/running the app:
 
 ```rust,no_run
-#[cfg(target_os == "linux")]
+#[cfg(target_os = "linux")]
 {
     use webkit2gtk_nvidia_quirk::{
         apply_workaround_with_options_and_webkit_version, ApplyWorkaroundOptions,
