@@ -46,6 +46,15 @@
 //! already set, workarounds are skipped entirely and the existing configuration
 //! is left untouched.
 //!
+//! The Hyprland DMABUF-renderer disable targets the first-frame
+//! explicit-sync protocol error fixed upstream in WebKitGTK 2.54.3 (WebKit
+//! PR #75772, bug 324551). Callers that know the running WebKitGTK version -
+//! Tauri apps via `tauri::webview_version().ok().as_deref()` - can pass it to
+//! [`apply_workaround_with_options_and_webkit_version`]; a version at or above
+//! 2.54.3 then skips that workaround and keeps the accelerated renderer. An
+//! absent or unparseable version fails closed (today's behavior), and the X11
+//! and strict-explicit-sync branches are unaffected by the version.
+//!
 //! ## Wayland
 //!
 //! WebKitGTK's DMA-BUF renderer enables the Wayland explicit sync protocol on
@@ -148,8 +157,9 @@
 //! - `1` / `true` / `yes` / `on` -> print the per-workaround diagnostic note
 //! - `debug` / `trace` / `verbose` / `2` -> print the note **and** a detection
 //!   summary (session type, primary-GPU NVIDIA, whether the NVIDIA driver is
-//!   loaded, detected compositor, Hyprland, `egl-wayland2` state, the chosen
-//!   workaround, and which workaround environment variables are set)
+//!   loaded, detected compositor, Hyprland, `egl-wayland2` state, the supplied
+//!   WebKitGTK version or `unknown`, the chosen workaround, and which
+//!   workaround environment variables are set)
 //!
 //! The debug detection trace is intentionally env-var controlled only; the
 //! builder API cannot enable it.
@@ -161,6 +171,15 @@
 //! [`needs_workaround`] to detect which workaround is needed.
 //!
 //! This is the recommended way to apply workarounds from CLI arguments.
+//!
+//! ### `apply_workaround_with_options_and_webkit_version(options: ApplyWorkaroundOptions, webkit_version: Option<&str>)`
+//!
+//! Like [`apply_workaround_with_options`], plus a caller-supplied running
+//! WebKitGTK version. On Hyprland, a version at or above 2.54.3 (the first
+//! release with the upstream explicit-sync fix) skips the DMABUF-renderer
+//! disable; an absent or unparseable version keeps today's fail-closed
+//! behavior. Force flags and already-set workaround environment variables
+//! keep their existing precedence over the version gate.
 //!
 //! ### `WorkaroundKind`
 //!
@@ -658,7 +677,8 @@ pub enum WorkaroundKind {
     /// Disable the WebKit DMABUF renderer.
     ///
     /// This workaround is needed for X11 sessions and for Hyprland Wayland
-    /// sessions with NVIDIA drivers.
+    /// sessions with NVIDIA drivers, unless the caller supplied a WebKitGTK
+    /// version known to contain the upstream Hyprland fix.
     DisableWebkitDmabufRenderer,
     /// Disable NVIDIA explicit sync.
     ///
@@ -669,32 +689,68 @@ pub enum WorkaroundKind {
     DisableNvExplicitSync,
 }
 
+/// First WebKitGTK version verified to contain the upstream fix for the
+/// Hyprland first-frame explicit-sync protocol error (WebKit PR #75772,
+/// bug 324551).
+///
+/// 2.54.3 is the first version empirically verified clean across multiple
+/// apps; the 2.54.2 release notes do not prove the backport landed there,
+/// so the floor stays at the verified version until the 2.54.2 sources are
+/// checked directly.
+const WEBKITGTK_VERSION_WITH_HYPR_FIX: (u32, u32, u32) = (2, 54, 3);
+
+/// Parses a WebKitGTK version string such as `2.54.3` (as returned by
+/// `tauri::webview_version()`) into a `(major, minor, micro)` tuple.
+///
+/// Only exactly three dot-separated numeric components parse; anything else
+/// (missing or extra components, non-numeric text, empty string, `None`) is
+/// treated as an unknown version so detection fails closed.
+fn parse_webkit_version(version: Option<&str>) -> Option<(u32, u32, u32)> {
+    let mut parts = version?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let micro = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, micro))
+}
+
 /// Selects the workaround for a detected session, GPU, compositor, and EGL
 /// library state.
 ///
 /// On Hyprland the DMA-BUF renderer is disabled entirely, since it both
 /// violates the compositor's acquire-point rule (a protocol error that kills
-/// the client) and triggers an NVIDIA EGL/GBM SIGSEGV during rendering. On
-/// other Wayland compositors that strictly enforce the acquire-point rule
-/// (e.g. KDE Plasma/KWin), explicit sync is disabled even when `egl-wayland2`
-/// is in use, because the renderer still omits acquire points and those
-/// compositors kill the connection regardless of which EGL library is loaded.
-/// On remaining tolerant compositors the explicit sync workaround is skipped
-/// when the dma-buf based `egl-wayland2` library is in use (NVIDIA driver 560+),
-/// since disabling explicit sync would degrade rendering performance; otherwise
-/// explicit sync is disabled.
+/// the client) and triggers an NVIDIA EGL/GBM SIGSEGV during rendering -
+/// unless the supplied WebKitGTK version is known to contain the upstream
+/// fix, in which case no workaround is selected and the accelerated
+/// renderer is kept. On other Wayland compositors that strictly enforce the
+/// acquire-point rule (e.g. KDE Plasma/KWin), explicit sync is disabled even
+/// when `egl-wayland2` is in use, because the renderer still omits acquire
+/// points and those compositors kill the connection regardless of which EGL
+/// library is loaded. On remaining tolerant compositors the explicit sync
+/// workaround is skipped when the dma-buf based `egl-wayland2` library is in
+/// use (NVIDIA driver 560+), since disabling explicit sync would degrade
+/// rendering performance; otherwise explicit sync is disabled.
 fn workaround_for(
     session: SessionType,
     nvidia_detected: bool,
     hyprland: bool,
     explicit_sync_strict: bool,
     egl_wayland2: bool,
+    webkit_version: Option<(u32, u32, u32)>,
 ) -> WorkaroundKind {
     if !nvidia_detected {
         return WorkaroundKind::None;
     }
     match session {
-        SessionType::Wayland if hyprland => WorkaroundKind::DisableWebkitDmabufRenderer,
+        SessionType::Wayland if hyprland => {
+            if webkit_version.is_some_and(|v| v >= WEBKITGTK_VERSION_WITH_HYPR_FIX) {
+                WorkaroundKind::None
+            } else {
+                WorkaroundKind::DisableWebkitDmabufRenderer
+            }
+        }
         SessionType::Wayland if explicit_sync_strict => WorkaroundKind::DisableNvExplicitSync,
         SessionType::Wayland if egl_wayland2 => WorkaroundKind::None,
         SessionType::Wayland => WorkaroundKind::DisableNvExplicitSync,
@@ -741,6 +797,7 @@ struct Detection {
     hyprland: bool,
     explicit_sync_strict: bool,
     egl_wayland2: bool,
+    webkit_version: Option<(u32, u32, u32)>,
     kind: WorkaroundKind,
 }
 
@@ -749,7 +806,11 @@ struct Detection {
 /// When a workaround environment variable is already set (see
 /// [`workaround_already_configured`]), the chosen workaround is overridden to
 /// [`WorkaroundKind::None`] so existing configuration is left untouched.
-fn detect() -> Detection {
+///
+/// `webkit_version` is the caller-supplied running WebKitGTK version, parsed
+/// by [`parse_webkit_version`]; `None` means unknown and keeps the
+/// fail-closed behavior.
+fn detect(webkit_version: Option<(u32, u32, u32)>) -> Detection {
     let devices = enumerate_gpus();
     let primary_gpu_nvidia = devices.iter().any(|d| d.is_primary && d.is_nvidia);
     let driver_loaded = nvidia_driver_loaded(&devices);
@@ -765,6 +826,7 @@ fn detect() -> Detection {
         hyprland,
         explicit_sync_strict,
         egl_wayland2,
+        webkit_version,
     );
     if kind != WorkaroundKind::None && workaround_already_configured() {
         kind = WorkaroundKind::None;
@@ -777,6 +839,7 @@ fn detect() -> Detection {
         hyprland,
         explicit_sync_strict,
         egl_wayland2,
+        webkit_version,
         kind,
     }
 }
@@ -817,6 +880,13 @@ fn print_debug_trace(detection: &Detection) {
         detection.explicit_sync_strict
     );
     eprintln!("  egl-wayland2 active: {}", detection.egl_wayland2);
+    eprintln!(
+        "  webkit version: {}",
+        detection
+            .webkit_version
+            .map(|(major, minor, micro)| format!("{major}.{minor}.{micro}"))
+            .unwrap_or_else(|| "unknown".to_string())
+    );
     eprintln!("  chosen workaround: {}", workaround_name(detection.kind));
     for var in WORKAROUND_ENV_VARS {
         eprintln!("  {var} set: {}", std::env::var_os(var).is_some());
@@ -832,6 +902,11 @@ fn print_debug_trace(detection: &Detection) {
 /// [`WORKAROUND_ENV_VARS`]) is already set, so existing configuration is left
 /// untouched.
 ///
+/// This function supplies no WebKitGTK version, so it treats the version as
+/// unknown and keeps the fail-closed workarounds; use
+/// [`apply_workaround_with_options_and_webkit_version`] to let a known-fixed
+/// version skip the Hyprland DMABUF-renderer disable.
+///
 /// # Returns
 ///
 ///  `None` if no workaround is needed
@@ -844,7 +919,7 @@ fn print_debug_trace(detection: &Detection) {
 /// [`nv_disable_explicit_sync`] to apply the respective workaround.
 /// Call this first, then call the workaround if needed - ideally before spawning any threads.
 pub fn needs_workaround() -> WorkaroundKind {
-    detect().kind
+    detect(None).kind
 }
 
 /// Checks if the primary GPU is an NVIDIA GPU.
@@ -1024,11 +1099,70 @@ impl ApplyWorkaroundOptions {
 /// This function modifies the process environment. Call it early in your
 /// application's startup, before any threading has begun.
 pub fn apply_workaround_with_options(options: ApplyWorkaroundOptions) {
+    apply_workaround_with_options_and_parsed_webkit_version(options, None);
+}
+
+/// Applies workarounds based on the provided options and the running
+/// WebKitGTK version.
+///
+/// Behaves exactly like [`apply_workaround_with_options`], except that the
+/// caller-supplied WebKitGTK version gates automatic selection on Hyprland:
+/// when the version is at or above the first release containing the upstream
+/// explicit-sync fix (WebKitGTK 2.54.3), the DMABUF-renderer disable is not
+/// selected and the accelerated renderer is kept. When the version is absent,
+/// unknown, or unparseable, behavior is exactly as today (fail closed). The
+/// version gate affects only automatic selection on Hyprland Wayland
+/// sessions: X11 still disables the DMABUF renderer, strict-explicit-sync
+/// compositors still disable NVIDIA explicit sync, explicit force flags still
+/// win over the version, and already-set workaround environment variables
+/// still skip everything.
+///
+/// Tauri apps obtain the running version from the safe wrapper
+/// `tauri::webview_version()`, e.g. `tauri::webview_version().ok().as_deref()`.
+/// The crate itself never loads or calls into WebKitGTK.
+///
+/// # Arguments
+///
+/// * `options` - The workaround options to apply
+/// * `webkit_version` - The running WebKitGTK version string, e.g. `"2.54.3"`,
+///   or `None` when unknown
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use webkit2gtk_nvidia_quirk::{
+///     ApplyWorkaroundOptions, apply_workaround_with_options_and_webkit_version,
+/// };
+///
+/// apply_workaround_with_options_and_webkit_version(
+///     ApplyWorkaroundOptions::default(),
+///     Some("2.54.3"),
+/// );
+/// ```
+///
+/// # Note
+///
+/// This function modifies the process environment. Call it early in your
+/// application's startup, before any threading has begun.
+pub fn apply_workaround_with_options_and_webkit_version(
+    options: ApplyWorkaroundOptions,
+    webkit_version: Option<&str>,
+) {
+    apply_workaround_with_options_and_parsed_webkit_version(
+        options,
+        parse_webkit_version(webkit_version),
+    );
+}
+
+fn apply_workaround_with_options_and_parsed_webkit_version(
+    options: ApplyWorkaroundOptions,
+    webkit_version: Option<(u32, u32, u32)>,
+) {
     let automatic = !options.force_disable_dmabuf && !options.force_disable_nv_explicit_sync;
     if workaround_already_configured() {
         // Trace even for forced calls so a skip is never silent at debug level.
         if debug_enabled() {
-            print_debug_trace(&detect());
+            print_debug_trace(&detect(webkit_version));
         }
         return;
     }
@@ -1039,7 +1173,7 @@ pub fn apply_workaround_with_options(options: ApplyWorkaroundOptions) {
         nv_disable_explicit_sync(options.verbose);
     }
     if automatic {
-        let detection = detect();
+        let detection = detect(webkit_version);
         match detection.kind {
             WorkaroundKind::None => {}
             WorkaroundKind::DisableWebkitDmabufRenderer => {
@@ -1425,7 +1559,7 @@ mod tests {
             // render path SIGSEVs, so the DMABUF renderer is disabled even with
             // egl-wayland2 active (the workaround must not be skipped).
             assert_eq!(
-                workaround_for(SessionType::Wayland, true, true, false, true),
+                workaround_for(SessionType::Wayland, true, true, false, true, None),
                 WorkaroundKind::DisableWebkitDmabufRenderer
             );
         }
@@ -1435,7 +1569,7 @@ mod tests {
             // On compositors that tolerate the missing acquire point (e.g. niri),
             // egl-wayland2 works and the workaround is skipped.
             assert_eq!(
-                workaround_for(SessionType::Wayland, true, false, false, true),
+                workaround_for(SessionType::Wayland, true, false, false, true, None),
                 WorkaroundKind::None
             );
         }
@@ -1443,7 +1577,7 @@ mod tests {
         #[test]
         fn test_wayland_without_egl_wayland2_disables_nv_explicit_sync() {
             assert_eq!(
-                workaround_for(SessionType::Wayland, true, false, false, false),
+                workaround_for(SessionType::Wayland, true, false, false, false, None),
                 WorkaroundKind::DisableNvExplicitSync
             );
         }
@@ -1451,7 +1585,7 @@ mod tests {
         #[test]
         fn test_x11_disables_dmabuf_renderer() {
             assert_eq!(
-                workaround_for(SessionType::X11, true, false, false, false),
+                workaround_for(SessionType::X11, true, false, false, false, None),
                 WorkaroundKind::DisableWebkitDmabufRenderer
             );
         }
@@ -1459,7 +1593,7 @@ mod tests {
         #[test]
         fn test_unknown_session_is_noop() {
             assert_eq!(
-                workaround_for(SessionType::Unknown, true, false, false, false),
+                workaround_for(SessionType::Unknown, true, false, false, false, None),
                 WorkaroundKind::None
             );
         }
@@ -1467,11 +1601,11 @@ mod tests {
         #[test]
         fn test_no_nvidia_is_noop() {
             assert_eq!(
-                workaround_for(SessionType::Wayland, false, true, false, true),
+                workaround_for(SessionType::Wayland, false, true, false, true, None),
                 WorkaroundKind::None
             );
             assert_eq!(
-                workaround_for(SessionType::X11, false, false, false, false),
+                workaround_for(SessionType::X11, false, false, false, false, None),
                 WorkaroundKind::None
             );
         }
@@ -1482,7 +1616,7 @@ mod tests {
             // egl-wayland2 active (observed: Error 71 on driver 615 + wayland2),
             // so explicit sync must be disabled instead of skipping.
             assert_eq!(
-                workaround_for(SessionType::Wayland, true, false, true, true),
+                workaround_for(SessionType::Wayland, true, false, true, true, None),
                 WorkaroundKind::DisableNvExplicitSync
             );
         }
@@ -1490,7 +1624,7 @@ mod tests {
         #[test]
         fn test_strict_sync_compositor_without_egl_wayland2() {
             assert_eq!(
-                workaround_for(SessionType::Wayland, true, false, true, false),
+                workaround_for(SessionType::Wayland, true, false, true, false, None),
                 WorkaroundKind::DisableNvExplicitSync
             );
         }
@@ -1576,6 +1710,110 @@ mod tests {
         }
     }
 
+    mod webkit_version {
+        use super::*;
+
+        #[test]
+        fn test_parse_webkit_version_exactly_three_numeric_components() {
+            assert_eq!(parse_webkit_version(Some("2.54.3")), Some((2, 54, 3)));
+            assert_eq!(parse_webkit_version(Some("2.52.6")), Some((2, 52, 6)));
+            assert_eq!(parse_webkit_version(Some("3.0.0")), Some((3, 0, 0)));
+        }
+
+        #[test]
+        fn test_parse_webkit_version_rejects_anything_else() {
+            for version in ["2.54", "2.54.3.1", "", "latest", "2.54.x", "2..3", ".54.3"] {
+                assert_eq!(
+                    parse_webkit_version(Some(version)),
+                    None,
+                    "version: {version}"
+                );
+            }
+            assert_eq!(parse_webkit_version(None), None);
+        }
+
+        #[test]
+        fn test_hyprland_fixed_version_skips_dmabuf_disable() {
+            // Exactly at the verified-fixed floor counts as fixed.
+            let version = parse_webkit_version(Some("2.54.3"));
+            assert_eq!(
+                workaround_for(SessionType::Wayland, true, true, false, true, version),
+                WorkaroundKind::None
+            );
+            let newer = parse_webkit_version(Some("2.55.0"));
+            assert_eq!(
+                workaround_for(SessionType::Wayland, true, true, false, false, newer),
+                WorkaroundKind::None
+            );
+        }
+
+        #[test]
+        fn test_hyprland_below_floor_keeps_dmabuf_disable() {
+            for raw in ["2.52.6", "2.54.2"] {
+                let version = parse_webkit_version(Some(raw));
+                assert_eq!(
+                    workaround_for(SessionType::Wayland, true, true, false, true, version),
+                    WorkaroundKind::DisableWebkitDmabufRenderer,
+                    "version: {raw}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_hyprland_unknown_version_keeps_dmabuf_disable() {
+            assert_eq!(
+                workaround_for(SessionType::Wayland, true, true, false, true, None),
+                WorkaroundKind::DisableWebkitDmabufRenderer
+            );
+            let malformed = parse_webkit_version(Some("latest"));
+            assert_eq!(
+                workaround_for(SessionType::Wayland, true, true, false, true, malformed),
+                WorkaroundKind::DisableWebkitDmabufRenderer
+            );
+        }
+
+        #[test]
+        fn test_x11_fixed_version_keeps_dmabuf_disable() {
+            let version = parse_webkit_version(Some("2.54.3"));
+            assert_eq!(
+                workaround_for(SessionType::X11, true, false, false, false, version),
+                WorkaroundKind::DisableWebkitDmabufRenderer
+            );
+        }
+
+        #[test]
+        fn test_strict_compositor_fixed_version_keeps_sync_disable() {
+            let version = parse_webkit_version(Some("2.54.3"));
+            assert_eq!(
+                workaround_for(SessionType::Wayland, true, false, true, true, version),
+                WorkaroundKind::DisableNvExplicitSync
+            );
+        }
+
+        #[test]
+        fn test_hyprland_without_nvidia_is_noop_at_any_version() {
+            let version = parse_webkit_version(Some("2.54.3"));
+            assert_eq!(
+                workaround_for(SessionType::Wayland, false, true, false, true, version),
+                WorkaroundKind::None
+            );
+        }
+
+        #[test]
+        fn test_options_exhaustive_literal_construction_still_compiles() {
+            // Compatibility guard: downstream crates construct the options
+            // struct with an exhaustive literal; that must keep compiling.
+            let options = ApplyWorkaroundOptions {
+                force_disable_dmabuf: false,
+                force_disable_nv_explicit_sync: false,
+                verbose: false,
+            };
+            assert!(!options.force_disable_dmabuf);
+            assert!(!options.force_disable_nv_explicit_sync);
+            assert!(!options.verbose);
+        }
+    }
+
     /// Integration test: exercises the full GPU-detection pipeline
     /// (`enumerate_gpus_at` + `nvidia_driver_loaded`) against a fake sysfs
     /// tree that mimics what is actually visible inside a Flatpak sandbox,
@@ -1615,7 +1853,8 @@ mod tests {
                 primary_gpu_is_nvidia && driver_loaded,
                 false,
                 false,
-                false
+                false,
+                None
             ),
             WorkaroundKind::DisableNvExplicitSync
         );
@@ -1836,6 +2075,28 @@ mod tests {
         fn test_force_shm_var_set_skips() {
             with_workaround_vars(None, None, None, Some("1"), || {
                 assert!(workaround_already_configured());
+            });
+        }
+
+        #[test]
+        fn test_apply_with_fixed_version_force_still_wins() {
+            with_workaround_vars(None, None, None, None, || {
+                apply_workaround_with_options_and_webkit_version(
+                    ApplyWorkaroundOptions::default().force_disable_dmabuf(true),
+                    Some("2.54.3"),
+                );
+                assert!(std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some());
+            });
+        }
+
+        #[test]
+        fn test_apply_with_webkit_version_skips_when_dmabuf_already_set() {
+            with_workaround_vars(Some("1"), None, None, None, || {
+                apply_workaround_with_options_and_webkit_version(
+                    ApplyWorkaroundOptions::default().force_disable_nv_explicit_sync(true),
+                    Some("2.54.3"),
+                );
+                assert!(std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none());
             });
         }
 
